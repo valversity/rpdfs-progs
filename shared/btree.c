@@ -181,11 +181,18 @@ static u16 find_key_ind(struct ngnfs_btree_block *bt, struct ngnfs_btree_key *ke
  * this after having checked if they should split so we don't have to
  * check if the block is too full to justify compacting.
  */
-static bool should_compact(struct ngnfs_btree_block *bt, u16 val_size)
+static bool should_compact(struct ngnfs_btree_block *bt, u16 val_size, u16 old_size, int op)
 {
-	u16 size = aligned_item_size(val_size);
+	u16 size = aligned_item_size(val_size) - aligned_item_size(old_size);;
+	int ret;
 
-	return (size > le16_to_cpu(bt->tail_free)) && (size <= le16_to_cpu(bt->total_free));
+	if (op == BOP_DELETE)
+		ret = false;
+	else
+		ret = (size > le16_to_cpu(bt->tail_free)) && (size <= le16_to_cpu(bt->total_free));
+
+	//printf("should_compact: %s\n", ret ? "true" : "false");
+	return ret;
 }
 
 /*
@@ -198,13 +205,21 @@ static bool should_compact(struct ngnfs_btree_block *bt, u16 val_size)
  * would fit in fragmented free space, but free space is so low that
  * we're likely to split anyway soon after compaction.
  */
-static bool should_split(struct ngnfs_btree_block *bt, u16 val_size)
+static bool should_split(struct ngnfs_btree_block *bt, u16 val_size, int op)
 {
 	u16 size = aligned_item_size(val_size);
 	u16 total_free = le16_to_cpu(bt->total_free);
+	int ret;
 
-	return (size > total_free) ||
-	       (size > le16_to_cpu(bt->tail_free) && total_free < NGNFS_BTREE_SPLIT_FREE_THRESH);
+	if (op == BOP_DELETE)
+		ret = false;
+	else
+		ret = (size > total_free) ||
+		      (size > le16_to_cpu(bt->tail_free) &&
+		       total_free < NGNFS_BTREE_SPLIT_FREE_THRESH);
+
+	//printf("should_split: %s: val_size %d op %d\n", ret ? "true" : "false", val_size, op);
+	return ret;
 }
 
 /*
@@ -213,10 +228,20 @@ static bool should_split(struct ngnfs_btree_block *bt, u16 val_size)
  * population must be small enough and we want to pull items from
  * neighboring blocks to restore balance.
  */
-static bool should_merge(struct ngnfs_btree_block *bt, u16 val_size)
+static bool should_merge(struct ngnfs_btree_block *bt, u16 val_size, u16 old_size, int op)
 {
-	return le16_to_cpu(bt->total_free) + aligned_item_size(val_size) >=
-		NGNFS_BTREE_MERGE_FREE_THRESH;
+	int ret;
+
+	if (op == BOP_INSERT)
+		ret = false;
+	else
+		ret = le16_to_cpu(bt->total_free) +
+		      aligned_item_size(val_size) -
+		      aligned_item_size(old_size) >=
+		      NGNFS_BTREE_MERGE_FREE_THRESH;
+
+	//printf("should_merge: %s\n", ret ? "true" : "false");
+	return ret;
 }
 
 /*
@@ -248,24 +273,38 @@ static struct ngnfs_btree_item *insert_item(struct ngnfs_txn_block *tblk,
 					    struct ngnfs_btree_block *bt, u16 ind,
 					    struct ngnfs_btree_key *key, void *val, u16 val_size)
 {
+	/* beginning of free space */
 	u16 off = NGNFS_BLOCK_SIZE - le16_to_cpu(bt->tail_free);
+	/* get an item pointer to the beginning of free space */
 	struct ngnfs_btree_item *item = item_from_off(bt, off);
+	/* make the size aligned */
 	u16 bytes = aligned_item_size(val_size);
 
+	/* check that our ind is reasonable */
 	BUG_ON(ind >= NGNFS_BTREE_MAX_ITEMS);
+	/* check that it fits */
 	BUG_ON(le16_to_cpu(bt->tail_free) - bytes > NGNFS_BTREE_MAX_FREE);
 	BUG_ON(le16_to_cpu(bt->total_free) - bytes > NGNFS_BTREE_MAX_FREE);
 
+	/* move all following item headers right by 1 to make space for our header */
 	memmove_item_headers(tblk, bt, ind, 1);
+	/* remove from tail free */
 	ngnfs_tblk_le16_add_cpu(tblk, &bt->tail_free, -bytes);
+	/* remove from total free */
 	ngnfs_tblk_le16_add_cpu(tblk, &bt->total_free, -bytes);
+	/* add to nr of items */
 	ngnfs_tblk_le16_add_cpu(tblk, &bt->nr_items, 1);
+	/* set the offset in the item header to our value */
 	ngnfs_tblk_assign(tblk, bt->ihdrs[ind].off, cpu_to_le16(off));
+	/* set the size */
 	ngnfs_tblk_assign(tblk, bt->ihdrs[ind].val_size, cpu_to_le16(val_size));
 
+	/* set the key */
 	ngnfs_tblk_assign(tblk, item->key, *key);
 	if (val_size) {
+		/* copy the value into the btree block */
 		ngnfs_tblk_memcpy(tblk, &item->val[0], val, val_size);
+		/* zero out anything between this and the next aligned value */
 		ngnfs_tblk_zero_tail(tblk, &item->val[0], val_size,
 				     ALIGN(val_size, NGNFS_BTREE_ITEM_ALIGN));
 	}
@@ -288,24 +327,96 @@ static struct ngnfs_btree_item *insert_item(struct ngnfs_txn_block *tblk,
  */
 static void delete_item(struct ngnfs_txn_block *tblk, struct ngnfs_btree_block *bt, u16 ind)
 {
+	/* get the pointer to the existing value */
 	struct ngnfs_btree_item *item = item_from_ind(bt, ind);
+	/* get the aligned item size */
 	u16 bytes = aligned_item_size(item_val_size(bt, ind));
+	/* get the offset within the block */
 	u16 off = le16_to_cpu(bt->ihdrs[ind].off);
 	u16 nr;
 
+	/* check that we don't go negative on free space */
 	BUG_ON(le16_to_cpu(bt->tail_free) + bytes > NGNFS_BTREE_MAX_FREE);
 	BUG_ON(le16_to_cpu(bt->total_free) + bytes > NGNFS_BTREE_MAX_FREE);
 
+	/* increase tailfree if the value was at the tail */
 	if (off == NGNFS_BLOCK_SIZE - le16_to_cpu(bt->tail_free) - bytes)
 		ngnfs_tblk_le16_add_cpu(tblk, &bt->tail_free, bytes);
+	/* increase total free */
 	ngnfs_tblk_le16_add_cpu(tblk, &bt->total_free, bytes);
 
+	/* delete the item header by moving the others over it */
 	memmove_item_headers(tblk, bt, ind + 1, -1);
+	/* reduce the number of items */
 	ngnfs_tblk_le16_add_cpu(tblk, &bt->nr_items, -1);
 
+	/* zero out the last item header */
 	nr = le16_to_cpu(bt->nr_items);
 	ngnfs_tblk_memset(tblk, &bt->ihdrs[nr], 0, sizeof(struct ngnfs_btree_item_header));
+	/* zero out the old item value */
 	ngnfs_tblk_memset(tblk, item, 0, bytes);
+}
+
+/*
+ * Replace an item, either in place if it is equal to or smaller than
+ * the existing item, or else allocate a new value and point the header
+ * at it. Then initialize it with the caller's arguments, and link it
+ * into the tree at the parent's link.
+ *
+ * Because this references an existing item we will not compact items
+ * here.  The caller must have ensured that there was sufficient free
+ * space for the item.
+ */
+static struct ngnfs_btree_item *replace_item(struct ngnfs_txn_block *tblk,
+					     struct ngnfs_btree_block *bt, u16 ind,
+					     struct ngnfs_btree_key *key, void *val, u16 val_size)
+{
+	/* beginning of free space */
+	u16 off = NGNFS_BLOCK_SIZE - le16_to_cpu(bt->tail_free);
+	/* get the current item size */
+	u16 old_size = item_val_size(bt, ind);
+	u16 old_bytes = aligned_item_size(old_size);
+	u16 val_bytes = aligned_item_size(val_size);
+	/* pointer to the location of the item value */
+	struct ngnfs_btree_item *item = item_from_ind(bt, ind);
+
+	//printf("replacing item ind %d old_size %d val_size %d\n", ind, old_size, val_size);
+
+	if (val_size > old_size) {
+		/* insert new value at tail, free/zero old value */
+		/* zero the old value */
+		ngnfs_tblk_memset(tblk, item, 0, old_size);
+		/* update the pointer of the item header */
+		ngnfs_tblk_assign(tblk, bt->ihdrs[ind].off, cpu_to_le16(off));
+		/* switch to new item */
+		item = item_from_ind(bt, ind);
+		/* remove from tail free */
+		ngnfs_tblk_le16_add_cpu(tblk, &bt->tail_free, old_bytes - val_bytes);
+	}
+
+	/* update key */
+	if (compare_keys(&item->key, key)) {
+		printf("updating key %llu %llu %llu to %llu %llu %llu\n",
+		       item->key.k[0], item->key.k[1], item->key.k[2], 
+		       key->k[0], key->k[1], key->k[2]);
+		ngnfs_tblk_assign(tblk, item->key, *key);
+	}
+	/* copy the new value */
+	if (val_size) {
+		printf("copying\n");
+		ngnfs_tblk_memcpy(tblk, &item->val[0], val, val_size);
+	}
+
+	if (val_size != old_size) {
+		/* update value size */
+		ngnfs_tblk_assign(tblk, bt->ihdrs[ind].val_size, cpu_to_le16(val_size));
+		/* zero out the tail of the value */
+		ngnfs_tblk_zero_tail(tblk, &item->val[0], val_size, val_bytes);
+		/* update total free */
+		ngnfs_tblk_le16_add_cpu(tblk, &bt->total_free, old_bytes - val_bytes);
+	}
+
+	return item;
 }
 
 static int cmp_ihdr_off(const void *A, const void *B, const void *priv)
@@ -577,6 +688,7 @@ static int split_block(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *txn,
 	u64 bnr;
 	int ret;
 
+	//printf("splitting block\n");
 	/* allocate new parent if we don't have one */
 	if (!trav->parent) {
 		ret = alloc_root_block(nfi, txn, root_tblk, root,
@@ -709,6 +821,9 @@ out:
  * also compact if we did neither and compaction would make room for an
  * insertion.
  *
+ * To handle the case of replacing an item, we include the operation and
+ * the index of the existing item to be replaced, if any.
+ *
  * The caller can tell us to return denied if we would have split/merged
  * but they didn't want us to.  This saves the caller from having to
  * test the split/merge conditions before calling.
@@ -723,10 +838,11 @@ enum {
 	TSM_COMPACTED,
 	TSM_DENIED,
 };
+
 static int try_split_merge(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *txn,
 			   struct ngnfs_txn_block *root_tblk, struct ngnfs_btree_root *root,
 			   struct traversal_blocks *trav, struct ngnfs_btree_key *key,
-			   size_t val_size, bool deny)
+			   int val_size, int old_size, int op, bool deny)
 {
 	bool splitting;
 	bool merging;
@@ -734,8 +850,10 @@ static int try_split_merge(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *
 	u64 bnr;
 	int ret;
 
-	splitting = should_split(trav->bt, val_size);
-	merging = !splitting && trav->parent && should_merge(trav->bt, val_size);
+	//printf("%s: val_size %d deny %d\n", __func__, val_size, deny);
+
+	splitting = should_split(trav->bt, val_size, op);
+	merging = !splitting && trav->parent && should_merge(trav->bt, val_size, old_size, op);
 
 	if (splitting || merging) {
 		if (deny) {
@@ -769,7 +887,7 @@ static int try_split_merge(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *
 			goto out;
 		ret = TSM_SPLIT_MERGED;
 
-	} else if (should_compact(trav->bt, val_size)) {
+	} else if (should_compact(trav->bt, val_size, old_size, op)) {
 		compact_items(trav->tblk, trav->bt);
 		ret = TSM_COMPACTED;
 
@@ -866,7 +984,8 @@ static int writable_leaf(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *tx
 
 		/* ensure that parent is prepared for child split/merge */
 		ret = try_split_merge(nfi, txn, root_tblk, root, trav, key,
-				      sizeof(struct ngnfs_block_ref), false);
+				      sizeof(struct ngnfs_block_ref),
+				      sizeof(struct ngnfs_block_ref), BOP_PREPARE, false);
 		if (ret < 0)
 			goto out;
 
@@ -1086,13 +1205,14 @@ int ngnfs_btree_write_iter(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *
 				goto out;
 			}
 
-			if (WARN_ON_ONCE(op.delete && !item)) {
+			if (WARN_ON_ONCE(((op.op == BOP_DELETE) || (op.op == BOP_REPLACE))
+					 && !item)) {
 				ret = -ENOENT;
 				goto out;
 			}
 
 			/* alloc new leaf block if tree is empty */
-			if (op.insert && !trav.bt) {
+			if ((op.op == BOP_INSERT) && !trav.bt) {
 				ret = alloc_root_block(nfi, txn, root_tblk, root,
 						       &trav.tblk, &trav.bt);
 				if (ret < 0)
@@ -1101,14 +1221,22 @@ int ngnfs_btree_write_iter(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *
 				/* ind/item already 0/NULL from !bt */
 			}
 
-			if (op.delete) {
+			if (op.op == BOP_DELETE) {
 				op.key = item->key;
 				op.val_size = item_val_size(trav.bt, ind);
 			}
 
-			if (op.insert || op.delete) {
+			if (op.op == BOP_REPLACE) {
+				op.key = item->key;
+				op.old_size = item_val_size(trav.bt, ind);
+			}
+
+			if ((op.op == BOP_INSERT) ||
+			    (op.op == BOP_DELETE) ||
+			    (op.op == BOP_REPLACE)) {
 				ret = try_split_merge(nfi, txn, root_tblk, root, &trav,
-						      &op.key, op.val_size, deny_split_merge);
+						      &op.key, op.val_size, op.old_size, op.op,
+						      deny_split_merge);
 				if (ret < 0)
 					goto out;
 				if (ret == TSM_DENIED) {
@@ -1131,15 +1259,19 @@ int ngnfs_btree_write_iter(struct ngnfs_fs_info *nfi, struct ngnfs_transaction *
 				}
 			}
 
-			if (op.insert) {
-				insert_item(trav.tblk, trav.bt, ind, &op.key, op.val, op.val_size);
-				ind++;
-
-			} else if (op.delete) {
+			if (op.op == BOP_DELETE) {
 				delete_item(trav.tblk, trav.bt, ind);
 				ret = check_free_root_block(nfi, txn, root_tblk, root, &trav);
 				if (ret < 0)
 					goto out;
+
+			} else if (op.op == BOP_INSERT) {
+				insert_item(trav.tblk, trav.bt, ind, &op.key, op.val, op.val_size);
+				ind++;
+
+			} else if (op.op == BOP_REPLACE) {
+				replace_item(trav.tblk, trav.bt, ind, &op.key, op.val, op.val_size);
+				ind++;
 
 			} else if (item) {
 				ind++;
