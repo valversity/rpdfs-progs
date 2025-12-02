@@ -265,11 +265,19 @@ static ssize_t recv_waiter(int fd, void *buf, size_t size, int flags)
 {
 	struct utask_cqe_waiter waiter;
 	struct io_uring_sqe *sqe;
+	size_t len = 0;
 	int ret;
 
-	sqe = utask_get_sqe_waiter(&waiter);
-	io_uring_prep_recv(sqe, fd, buf, size, flags | MSG_WAITALL);
-	ret = utask_wait_event_task(waiter.completed);
+	/* TODO: Figure out why io_uring returns a short read on aarch64 */
+	while (len < size) {
+		sqe = utask_get_sqe_waiter(&waiter);
+		io_uring_prep_recv(sqe, fd, buf + len, size - len, flags | MSG_WAITALL);
+		ret = utask_wait_event_task(waiter.completed);
+
+		if (waiter.res < 0)
+			break;
+		len += waiter.res;
+	}
 
 	/* == 0 when fd is shutdown/disconnected */
 	BUG_ON(ret == 0 && waiter.res > 0 && waiter.res != size);
