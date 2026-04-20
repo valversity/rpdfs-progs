@@ -113,9 +113,9 @@ static struct bstore_instance {
 	unsigned int nr_changes;
 	struct summary_change {
 		u64 bnr; /* fs bnr of the first block in the details block being summarized */
-		u8 alloc_count;
-		s8 inodes_delta;
 		s8 allocated_delta;
+		s8 inodes_delta;
+		u8 alloc_count;
 	} changing_summaries[RPDFS_DEV_COMMIT_MAX_ENTRIES];
 
 } global_bstore_inst = {
@@ -685,10 +685,11 @@ static void register_changed_summary(struct bstore_instance *inst, u64 det_lba,
 	if (chg == NULL) {
 		chg = &inst->changing_summaries[inst->nr_changes++];
 		chg->bnr = map.bnr;
-		memset(chg, 0, sizeof(struct summary_change));
+		chg->alloc_count = old->alloc_count;
+		chg->allocated_delta = 0;
+		chg->inodes_delta = 0;
 	}
 
-	chg->alloc_count = old->alloc_count + delta->alloc_count;
 	chg->allocated_delta += delta->alloc_count;
 	chg->inodes_delta += delta->nr_inodes;
 
@@ -709,7 +710,7 @@ static void apply_changed_summaries(struct bstore_instance *inst, int err)
 	for (i = 0; i < inst->nr_changes; i++) {
 		chg = &inst->changing_summaries[i];
 
-		set_free_count(chg->bnr, chg->alloc_count);
+		set_free_count(chg->bnr, chg->alloc_count + chg->allocated_delta);
 		inst->total_allocated += chg->allocated_delta;
 		inst->total_inodes += chg->inodes_delta;
 	}
