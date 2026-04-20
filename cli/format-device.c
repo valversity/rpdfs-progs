@@ -102,7 +102,7 @@ static int write_zeros(int orig_fd, off_t start, size_t len)
 		part = min(ZERO_SIZE, len);
 		ret = pwrite(fd, buf, part, start);
 		if (ret != part) {
-			if (have_direct && errno == EOPNOTSUPP) {
+			if (have_direct && (errno == EOPNOTSUPP || errno == EINVAL)) {
 				change_flags(fd, ~O_DIRECT, 0);
 				have_direct = false;
 				continue;
